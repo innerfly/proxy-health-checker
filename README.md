@@ -1,10 +1,10 @@
 # Proxy Checker
 
-A lightweight Go tool to check the health and latency of HTTP, HTTPS, SOCKS5, MTProto, and VLESS proxies.
+A lightweight Go tool to check the health and latency of HTTP, HTTPS, SOCKS5, MTProto, VLESS, and Telegram WEB proxies.
 
 ## Features
 
-- Supports HTTP, HTTPS, SOCKS5, MTProto, and VLESS proxies
+- Supports HTTP, HTTPS, SOCKS5, MTProto, VLESS, and Telegram WEB proxies
 - Concurrent proxy testing
 - Configurable test URL
 - Authentication support (username/password)
@@ -24,6 +24,7 @@ A lightweight Go tool to check the health and latency of HTTP, HTTPS, SOCKS5, MT
    https://proxy.example.com:443
    socks5://proxy.example.com:1080
    tg://proxy?server=tg.example.com&port=443&secret=eed598b8895c9b2b43d67d931cd5fed7ab79616e6465782e7275
+   https://t.me/webproxy?server=webproxy.example.com&secret=ddd598b8895c9b2b43d67d931cd5fed7ab
    vless://07842c30-a056-4f60-a624-6a0d7ad5a4f2@vpn.example.com:443?type=tcp&encryption=none&security=reality&pbk=9OoQlQq62iGD33uJ9Q4_FY4chLxK1tQp43bGKDDFHlM&fp=chrome&sni=dzen.ru&sid=c8c8022a&spx=%2F#vless
 
    TEST_URL=google.com
@@ -53,6 +54,27 @@ Required query parameters:
 
 Optional query parameters:
 - `port`: MTProto proxy port, defaults to `443`
+
+### WEB proxy format
+
+Use Telegram WEB proxy links in one of these formats:
+
+```text
+https://t.me/webproxy?server=<host>&secret=<secret>
+tg://webproxy?server=<host>&secret=<secret>
+```
+
+Required query parameters:
+- `server`: WEB proxy hostname (HTTPS on port `443` is implied)
+- `secret`: proxy secret as plain hex (16 bytes, or 17 bytes with the `dd` prefix)
+
+A deployment can serve the relay under a base path. In that case `server` contains
+`host/path` (percent-encoded as `%2F` in the link) and `secret` is the marked
+base64url form of the secret (byte `0x70` followed by the secret).
+
+The check derives the bridge capability from the host and secret, requests the
+hidden bridge page over HTTPS, and reports the proxy as healthy only if the relay
+returns it instead of the public website. This also verifies the secret.
 
 ### VLESS format
 

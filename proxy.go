@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -306,7 +311,187 @@ func checkVLESSProxy(proxyURL string, timeout time.Duration) ProxyResult {
 	return result
 }
 
+// isWEBProxyURL reports whether the link is a Telegram WEB proxy link,
+// for example https://t.me/webproxy?server=host&secret=... or tg://webproxy?...
+func isWEBProxyURL(proxyURL string) bool {
+	parsedProxy, err := url.Parse(proxyURL)
+	if err != nil {
+		return false
+	}
+
+	switch strings.ToLower(parsedProxy.Scheme) {
+	case "tg":
+		return strings.EqualFold(parsedProxy.Host, "webproxy")
+	case "http", "https":
+		switch strings.ToLower(parsedProxy.Hostname()) {
+		case "t.me", "www.t.me", "telegram.me", "www.telegram.me":
+			return strings.TrimSuffix(parsedProxy.Path, "/") == "/webproxy"
+		}
+	}
+
+	return false
+}
+
+// parseWEBServer splits the "server" parameter of a WEB proxy link into the
+// bridge hostname, the dial address and an optional base path.
+func parseWEBServer(server string) (host string, address string, basePath string, err error) {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return "", "", "", fmt.Errorf("missing server in WEB proxy URL")
+	}
+
+	hostPort, path, _ := strings.Cut(server, "/")
+	hostPort = strings.TrimSpace(hostPort)
+	if hostPort == "" {
+		return "", "", "", fmt.Errorf("invalid server in WEB proxy URL")
+	}
+
+	if parsedHost, port, splitErr := net.SplitHostPort(hostPort); splitErr == nil {
+		host = strings.ToLower(parsedHost)
+		address = net.JoinHostPort(host, port)
+	} else {
+		host = strings.ToLower(hostPort)
+		address = host
+	}
+
+	if host == "" {
+		return "", "", "", fmt.Errorf("invalid server in WEB proxy URL")
+	}
+
+	return host, address, strings.Trim(path, "/"), nil
+}
+
+// decodeWEBSecret decodes the secret from a WEB proxy link. Root deployments
+// carry plain hex (16 bytes, or 17 with the dd padding prefix). Base-path
+// deployments carry base64url of the byte 0x70 followed by the secret.
+func decodeWEBSecret(secret string, hasBasePath bool) ([]byte, error) {
+	secret = strings.TrimSpace(secret)
+
+	if len(secret) == 32 || len(secret) == 34 {
+		if decoded, err := hex.DecodeString(secret); err == nil {
+			if hasBasePath {
+				return nil, fmt.Errorf("invalid WEB proxy secret: base-path link must use a marked secret")
+			}
+			if len(decoded) == 16 || (len(decoded) == 17 && decoded[0] == 0xdd) {
+				return decoded, nil
+			}
+			return nil, fmt.Errorf("invalid WEB proxy secret length: %d bytes", len(decoded))
+		}
+	}
+
+	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding} {
+		decoded, err := encoding.DecodeString(secret)
+		if err != nil {
+			continue
+		}
+
+		if len(decoded) >= 17 && decoded[0] == 0x70 {
+			decoded = decoded[1:]
+		} else if hasBasePath {
+			return nil, fmt.Errorf("invalid WEB proxy secret: missing 0x70 marker")
+		}
+
+		if len(decoded) == 16 || (len(decoded) == 17 && decoded[0] == 0xdd) {
+			return decoded, nil
+		}
+	}
+
+	return nil, fmt.Errorf("invalid WEB proxy secret")
+}
+
+// deriveWEBBridge computes the bridge capability that selects the hidden
+// bridge page instead of the public website.
+func deriveWEBBridge(host string, basePath string, secret []byte) string {
+	context := "tdesktop-web-proxy-bridge-v1\n" + host
+	if basePath != "" {
+		context = "tdesktop-web-proxy-bridge-v2\n" + host + "\n" + basePath
+	}
+
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(context))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func checkWEBProxy(proxyURL string, timeout time.Duration) ProxyResult {
+	return checkWEBProxyWithClient(proxyURL, timeout, &http.Client{Timeout: timeout})
+}
+
+func checkWEBProxyWithClient(proxyURL string, timeout time.Duration, client *http.Client) ProxyResult {
+	start := time.Now()
+	result := ProxyResult{Proxy: proxyURL}
+
+	parsedProxy, err := url.Parse(proxyURL)
+	if err != nil {
+		result.Error = fmt.Sprintf("parse error: %v", err)
+		return result
+	}
+
+	query := parsedProxy.Query()
+	server := query.Get("server")
+	secret := query.Get("secret")
+
+	if server == "" {
+		result.Error = "missing server in WEB proxy URL"
+		return result
+	}
+	if secret == "" {
+		result.Error = "missing secret in WEB proxy URL"
+		return result
+	}
+
+	host, address, basePath, err := parseWEBServer(server)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+
+	secretBytes, err := decodeWEBSecret(secret, basePath != "")
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+
+	bridge := deriveWEBBridge(host, basePath, secretBytes)
+	bridgePath := "/"
+	if basePath != "" {
+		bridgePath = "/" + basePath + "/"
+	}
+	bridgeURL := "https://" + address + bridgePath + "?bridge=" + url.QueryEscape(bridge)
+
+	resp, err := client.Get(bridgeURL)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		result.Error = fmt.Sprintf("read error: %v", err)
+		return result
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		result.Error = fmt.Sprintf("status code: %d", resp.StatusCode)
+		return result
+	}
+
+	// An invalid secret is not an error on the relay: it silently serves the
+	// public website. The bridge page always talks to the carrier endpoint.
+	if !bytes.Contains(body, []byte("/api/v1/session")) {
+		result.Error = "bridge page not found (invalid secret?)"
+		return result
+	}
+
+	result.Healthy = true
+	result.Latency = time.Since(start)
+	return result
+}
+
 func checkProxy(proxyURL string, testURL string, timeout time.Duration) ProxyResult {
+	if isWEBProxyURL(proxyURL) {
+		return checkWEBProxy(proxyURL, timeout)
+	}
 	if strings.HasPrefix(proxyURL, "socks5://") {
 		return checkSOCKS5Proxy(proxyURL, testURL, timeout)
 	} else if strings.HasPrefix(proxyURL, "vless://") {

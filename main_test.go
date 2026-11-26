@@ -6,10 +6,15 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -184,6 +189,201 @@ func TestCheckMTProtoProxy(t *testing.T) {
 	result = checkMTProtoProxy(unreachableURL, timeout)
 	if result.Healthy {
 		t.Error("Expected unreachable proxy to be unhealthy")
+	}
+}
+
+func TestIsWEBProxyURL(t *testing.T) {
+	valid := []string{
+		"https://t.me/webproxy?server=proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+		"http://t.me/webproxy?server=proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+		"https://telegram.me/webproxy?server=proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+		"tg://webproxy?server=proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+	}
+	for _, proxyURL := range valid {
+		if !isWEBProxyURL(proxyURL) {
+			t.Errorf("Expected %q to be detected as a WEB proxy URL", proxyURL)
+		}
+	}
+
+	invalid := []string{
+		"https://t.me/proxy?server=proxy.example.com&port=443&secret=000102030405060708090a0b0c0d0e0f",
+		"tg://proxy?server=proxy.example.com&port=443&secret=000102030405060708090a0b0c0d0e0f",
+		"https://example.com/webproxy?server=proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+		"http://proxy.example.com:8080",
+	}
+	for _, proxyURL := range invalid {
+		if isWEBProxyURL(proxyURL) {
+			t.Errorf("Expected %q not to be detected as a WEB proxy URL", proxyURL)
+		}
+	}
+}
+
+func TestDeriveWEBBridge(t *testing.T) {
+	secret, err := hex.DecodeString("000102030405060708090a0b0c0d0e0f")
+	if err != nil {
+		t.Fatalf("Failed to decode secret: %v", err)
+	}
+	paddedSecret := append([]byte{0xdd}, secret...)
+
+	tests := []struct {
+		host     string
+		basePath string
+		secret   []byte
+		want     string
+	}{
+		{
+			host:   "proxy.example.com",
+			secret: secret,
+			want:   "MHLEY5PmW1GWqJkSrlmJpvJUiLhBH_QKy6yKg8a0JPk",
+		},
+		{
+			host:   "proxy.example.com",
+			secret: paddedSecret,
+			want:   "IpJrt3e7sKtzPyoXy6w-Zj6GGEvsvclN66JzQEfPYLA",
+		},
+		{
+			host:     "proxy.example.com",
+			basePath: "dobry-cola-super-app",
+			secret:   secret,
+			want:     "hHz99Xs93EN1j91G9gpNepXwGNNt5YdAFkEVk_LlqdQ",
+		},
+		{
+			host:     "proxy.example.com",
+			basePath: "dobry-cola-super-app",
+			secret:   paddedSecret,
+			want:     "TGUkZaevsavLbHvlNWipnRoYxgzZ51ioWvbxgGT3wHo",
+		},
+		{
+			host:   "w3.innerfly.ru",
+			secret: mustDecodeHex(t, "ddd598b8895c9b2b43d67d931cd5fed7ab"),
+			want:   "4yKClV-_xqAPXKy9B_9-YwbZ2FOD3OuzskDoRAX9lwY",
+		},
+	}
+
+	for _, tt := range tests {
+		got := deriveWEBBridge(tt.host, tt.basePath, tt.secret)
+		if got != tt.want {
+			t.Errorf("deriveWEBBridge(%q, %q) = %q, want %q", tt.host, tt.basePath, got, tt.want)
+		}
+	}
+}
+
+func mustDecodeHex(t *testing.T, value string) []byte {
+	t.Helper()
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		t.Fatalf("Failed to decode %q: %v", value, err)
+	}
+	return decoded
+}
+
+func TestCheckWEBProxy(t *testing.T) {
+	secretHex := "000102030405060708090a0b0c0d0e0f"
+	secret := mustDecodeHex(t, secretHex)
+
+	var gotBridge string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := deriveWEBBridge("127.0.0.1", "", secret)
+		if r.URL.Path != "/" || r.URL.Query().Get("bridge") != expected {
+			io.WriteString(w, "<html><title>Public site</title></html>")
+			return
+		}
+		gotBridge = r.URL.Query().Get("bridge")
+		io.WriteString(w, "<script>fetch('/api/v1/session')</script>")
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = 2 * time.Second
+	serverAddr := strings.TrimPrefix(server.URL, "https://")
+
+	webProxyURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape(serverAddr), secretHex)
+	result := checkWEBProxyWithClient(webProxyURL, 2*time.Second, client)
+	if !result.Healthy {
+		t.Errorf("Expected healthy WEB proxy, got error: %s", result.Error)
+	}
+	if gotBridge == "" {
+		t.Error("Expected the checker to request the derived bridge capability")
+	}
+
+	// An invalid secret makes the relay serve its public website, which must
+	// not be mistaken for a working bridge.
+	wrongSecretURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape(serverAddr), "ffffffffffffffffffffffffffffffff")
+	result = checkWEBProxyWithClient(wrongSecretURL, 2*time.Second, client)
+	if result.Healthy {
+		t.Error("Expected WEB proxy with a wrong secret to be unhealthy")
+	}
+	if !strings.Contains(result.Error, "bridge page not found") {
+		t.Errorf("Expected bridge page error, got: %s", result.Error)
+	}
+}
+
+func TestCheckWEBProxyBasePath(t *testing.T) {
+	secret := mustDecodeHex(t, "000102030405060708090a0b0c0d0e0f")
+	markedSecret := base64.RawURLEncoding.EncodeToString(append([]byte{0x70}, secret...))
+
+	var gotPath string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := deriveWEBBridge("127.0.0.1", "base/path", secret)
+		if r.URL.Path != "/base/path/" || r.URL.Query().Get("bridge") != expected {
+			io.WriteString(w, "<html><title>Public site</title></html>")
+			return
+		}
+		gotPath = r.URL.Path
+		io.WriteString(w, "<script>fetch('/api/v1/session')</script>")
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = 2 * time.Second
+	serverAddr := strings.TrimPrefix(server.URL, "https://")
+
+	webProxyURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape(serverAddr+"/base/path"), markedSecret)
+	result := checkWEBProxyWithClient(webProxyURL, 2*time.Second, client)
+	if !result.Healthy {
+		t.Errorf("Expected healthy base-path WEB proxy, got error: %s", result.Error)
+	}
+	if gotPath != "/base/path/" {
+		t.Errorf("Expected bridge path /base/path/, got %q", gotPath)
+	}
+
+	// A base-path link must carry the marked secret.
+	unmarkedURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape(serverAddr+"/base/path"), "000102030405060708090a0b0c0d0e0f")
+	result = checkWEBProxyWithClient(unmarkedURL, 2*time.Second, client)
+	if result.Healthy {
+		t.Error("Expected unmarked base-path secret to be unhealthy")
+	}
+}
+
+func TestCheckWEBProxyInvalidLinks(t *testing.T) {
+	timeout := 2 * time.Second
+
+	tests := []struct {
+		proxyURL   string
+		wantErrSub string
+	}{
+		{
+			proxyURL:   "https://t.me/webproxy?secret=000102030405060708090a0b0c0d0e0f",
+			wantErrSub: "missing server",
+		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=proxy.example.com",
+			wantErrSub: "missing secret",
+		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=proxy.example.com&secret=zzzz",
+			wantErrSub: "invalid WEB proxy secret",
+		},
+	}
+
+	for _, tt := range tests {
+		result := checkWEBProxy(tt.proxyURL, timeout)
+		if result.Healthy {
+			t.Errorf("Expected %q to be unhealthy", tt.proxyURL)
+		}
+		if !strings.Contains(result.Error, tt.wantErrSub) {
+			t.Errorf("Expected error containing %q for %q, got %q", tt.wantErrSub, tt.proxyURL, result.Error)
+		}
 	}
 }
 
