@@ -7,11 +7,13 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,11 +37,11 @@ func checkHTTPProxy(proxyURL string, testURL string, timeout time.Duration) Prox
 	}
 
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(parsedProxy),
-		DialContext: (&net.Dialer{
-			Timeout: timeout,
-		}).DialContext,
+		Proxy:               http.ProxyURL(parsedProxy),
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
 	}
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,
@@ -53,12 +55,13 @@ func checkHTTPProxy(proxyURL string, testURL string, timeout time.Duration) Prox
 	}
 	defer resp.Body.Close()
 
-	result.Healthy = resp.StatusCode == 200
 	result.Latency = time.Since(start)
-	if !result.Healthy {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		result.Error = fmt.Sprintf("status code: %d", resp.StatusCode)
+		return result
 	}
 
+	result.Healthy = true
 	return result
 }
 
@@ -192,6 +195,134 @@ func checkSOCKS5Proxy(proxyURL string, testURL string, timeout time.Duration) Pr
 	return result
 }
 
+// telegramLinkKind classifies Telegram share links. Both tg:// and
+// https://t.me/... forms are supported. The t.me host is only parsed, never
+// contacted: the checker always dials the server from the link parameters, so
+// an ISP that blocks t.me does not affect the checks.
+type telegramLinkKind int
+
+const (
+	telegramLinkNone telegramLinkKind = iota
+	telegramLinkMTProto
+	telegramLinkSOCKS
+	telegramLinkWEB
+)
+
+func isTelegramHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "t.me", "www.t.me",
+		"telegram.me", "www.telegram.me",
+		"telegram.dog", "www.telegram.dog":
+		return true
+	}
+	return false
+}
+
+func classifyTelegramLink(parsed *url.URL) telegramLinkKind {
+	if parsed == nil {
+		return telegramLinkNone
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "tg":
+		switch strings.ToLower(parsed.Host) {
+		case "proxy":
+			return telegramLinkMTProto
+		case "socks":
+			return telegramLinkSOCKS
+		case "webproxy":
+			return telegramLinkWEB
+		}
+	case "http", "https":
+		if !isTelegramHost(parsed.Hostname()) {
+			return telegramLinkNone
+		}
+		switch strings.TrimSuffix(parsed.Path, "/") {
+		case "/proxy":
+			return telegramLinkMTProto
+		case "/socks":
+			return telegramLinkSOCKS
+		case "/webproxy":
+			return telegramLinkWEB
+		}
+	}
+	return telegramLinkNone
+}
+
+func validPort(port string) error {
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 {
+		return fmt.Errorf("invalid port %q", port)
+	}
+	return nil
+}
+
+// dialAddress joins a host and port for dialing, adding IPv6 brackets and
+// tolerating an already bracketed literal.
+func dialAddress(host, port string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func isHexString(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, ch := range value {
+		if !((ch >= '0' && ch <= '9') ||
+			(ch >= 'a' && ch <= 'f') ||
+			(ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeBase64URL(value string) ([]byte, error) {
+	value = strings.TrimRight(strings.TrimSpace(value), "=")
+	return base64.RawURLEncoding.DecodeString(value)
+}
+
+// validateMTProtoSecret mirrors Telegram Desktop's MTProxy password rules:
+// 16 raw bytes, 17 bytes starting with 0xdd, or 21+ bytes starting with 0xee
+// (TLS emulation with an embedded domain). The secret may be hex or base64url.
+func validateMTProtoSecret(secret string) error {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return errors.New("missing secret in MTProto proxy URL")
+	}
+
+	var decoded []byte
+	if isHexString(secret) {
+		value, err := hex.DecodeString(secret)
+		if err != nil {
+			return errors.New("invalid MTProto secret: malformed hex")
+		}
+		decoded = value
+	} else {
+		value, err := decodeBase64URL(secret)
+		if err != nil {
+			return errors.New("invalid MTProto secret: expected hex or base64url")
+		}
+		decoded = value
+	}
+
+	switch {
+	case len(decoded) == 16:
+		return nil
+	case len(decoded) == 17 && decoded[0] == 0xdd:
+		return nil
+	case len(decoded) >= 21 && decoded[0] == 0xee:
+		return nil
+	case len(decoded) < 16:
+		return fmt.Errorf("invalid MTProto secret length: %d bytes", len(decoded))
+	default:
+		return errors.New("unsupported MTProto secret type")
+	}
+}
+
 func checkMTProtoProxy(proxyURL string, timeout time.Duration) ProxyResult {
 	start := time.Now()
 	result := ProxyResult{Proxy: proxyURL}
@@ -202,37 +333,41 @@ func checkMTProtoProxy(proxyURL string, timeout time.Duration) ProxyResult {
 		return result
 	}
 
-	var host string
-	port := "443"
-
-	switch {
-	case strings.HasPrefix(proxyURL, "tg://proxy"):
+	var host, port, secret string
+	switch strings.ToLower(parsedProxy.Scheme) {
+	case "tg", "http", "https":
 		query := parsedProxy.Query()
-		host = query.Get("server")
-		if host == "" {
-			result.Error = "missing server in tg://proxy URL"
+		host = strings.TrimSpace(query.Get("server"))
+		port = strings.TrimSpace(query.Get("port"))
+		secret = strings.TrimSpace(query.Get("secret"))
+		if secret == "" {
+			result.Error = "missing secret in MTProto proxy URL"
 			return result
 		}
-
-		if queryPort := query.Get("port"); queryPort != "" {
-			if _, err := strconv.Atoi(queryPort); err != nil {
-				result.Error = "invalid port in tg://proxy URL"
-				return result
-			}
-			port = queryPort
+		if err := validateMTProtoSecret(secret); err != nil {
+			result.Error = err.Error()
+			return result
 		}
-	case strings.HasPrefix(proxyURL, "mtproto://"):
+	case "mtproto":
 		host = parsedProxy.Hostname()
 		port = parsedProxy.Port()
-		if port == "" {
-			port = "8443"
+		if secret = strings.TrimSpace(parsedProxy.Query().Get("secret")); secret != "" {
+			if err := validateMTProtoSecret(secret); err != nil {
+				result.Error = err.Error()
+				return result
+			}
 		}
 	default:
 		result.Error = "unsupported MTProto URL format"
 		return result
 	}
 
-	address := net.JoinHostPort(host, port)
+	address, err := mtprotoAddress(host, port)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+
 	conn, err := net.DialTimeout("tcp", address, timeout)
 	if err != nil {
 		result.Error = err.Error()
@@ -243,6 +378,97 @@ func checkMTProtoProxy(proxyURL string, timeout time.Duration) ProxyResult {
 	result.Healthy = true
 	result.Latency = time.Since(start)
 	return result
+}
+
+func mtprotoAddress(host, port string) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", errors.New("missing server in MTProto proxy URL")
+	}
+	if strings.ContainsAny(host, "/?#@ \t\r\n") {
+		return "", fmt.Errorf("invalid server in MTProto proxy URL: %q", host)
+	}
+	if embeddedHost, embeddedPort, err := net.SplitHostPort(host); err == nil {
+		if port == "" {
+			port = embeddedPort
+		}
+		host = embeddedHost
+	}
+	if port == "" {
+		port = "443"
+	}
+	if err := validPort(port); err != nil {
+		return "", err
+	}
+	return dialAddress(host, port), nil
+}
+
+// checkTelegramSOCKSProxy handles Telegram's https://t.me/socks and
+// tg://socks links, which carry the endpoint in query parameters.
+func checkTelegramSOCKSProxy(proxyURL string, testURL string, timeout time.Duration) ProxyResult {
+	parsedProxy, err := url.Parse(proxyURL)
+	if err != nil {
+		return ProxyResult{Proxy: proxyURL, Error: fmt.Sprintf("parse error: %v", err)}
+	}
+
+	query := parsedProxy.Query()
+	host := strings.TrimSpace(query.Get("server"))
+	port := strings.TrimSpace(query.Get("port"))
+	if host == "" {
+		return ProxyResult{Proxy: proxyURL, Error: "missing server in SOCKS proxy URL"}
+	}
+	if port == "" {
+		return ProxyResult{Proxy: proxyURL, Error: "missing port in SOCKS proxy URL"}
+	}
+	if err := validPort(port); err != nil {
+		return ProxyResult{Proxy: proxyURL, Error: err.Error()}
+	}
+
+	target := &url.URL{
+		Scheme: "socks5",
+		Host:   dialAddress(host, port),
+	}
+	username := query.Get("user")
+	password := query.Get("pass")
+	if username != "" {
+		target.User = url.UserPassword(username, password)
+	}
+
+	result := checkSOCKS5Proxy(target.String(), testURL, timeout)
+	result.Proxy = proxyURL
+	return result
+}
+
+var vlessUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// validateVLESSLink validates the parts of a VLESS link that the checker can
+// verify without speaking the VLESS protocol.
+func validateVLESSLink(uuid string, query url.Values) error {
+	if !vlessUUIDPattern.MatchString(uuid) {
+		return fmt.Errorf("invalid UUID in VLESS URL: %q", uuid)
+	}
+
+	switch security := strings.ToLower(strings.TrimSpace(query.Get("security"))); security {
+	case "", "none", "tls":
+		return nil
+	case "reality":
+		pbk := strings.TrimSpace(query.Get("pbk"))
+		if pbk == "" {
+			return errors.New("missing pbk in REALITY VLESS URL")
+		}
+		key, err := decodeBase64URL(pbk)
+		if err != nil || len(key) != 32 {
+			return errors.New("invalid pbk in REALITY VLESS URL: expected 32-byte base64url key")
+		}
+		if sid := strings.TrimSpace(query.Get("sid")); sid != "" {
+			if len(sid) > 16 || len(sid)%2 != 0 || !isHexString(sid) {
+				return errors.New("invalid sid in REALITY VLESS URL: expected up to 8 bytes of hex")
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported security type in VLESS URL: %q", security)
+	}
 }
 
 func checkVLESSProxy(proxyURL string, timeout time.Duration) ProxyResult {
@@ -258,6 +484,11 @@ func checkVLESSProxy(proxyURL string, timeout time.Duration) ProxyResult {
 	uuid := parsedProxy.User.Username()
 	if uuid == "" {
 		result.Error = "missing UUID in VLESS URL"
+		return result
+	}
+
+	if err := validateVLESSLink(uuid, parsedProxy.Query()); err != nil {
+		result.Error = err.Error()
 		return result
 	}
 
@@ -280,21 +511,23 @@ func checkVLESSProxy(proxyURL string, timeout time.Duration) ProxyResult {
 	}
 	defer conn.Close()
 
-	security := parsedProxy.Query().Get("security")
+	security := strings.ToLower(strings.TrimSpace(parsedProxy.Query().Get("security")))
 	if security == "tls" || security == "reality" {
 		sni := parsedProxy.Query().Get("sni")
 		if sni == "" {
 			sni = host
 		}
 
+		// Certificate verification is deliberately disabled. For TLS it would
+		// reject self-signed deployments, and for REALITY it is meaningless:
+		// without the REALITY exchange (uTLS + X25519 auth) the server falls
+		// back to the spoofed site and presents that site's certificate. The
+		// checker therefore only proves that the endpoint accepts a TLS
+		// handshake for the configured SNI; it does not validate pbk/sid
+		// against the server.
 		tlsConfig := &tls.Config{
-			ServerName: sni,
-		}
-
-		if security == "reality" {
-			tlsConfig.InsecureSkipVerify = false
-		} else {
-			tlsConfig.InsecureSkipVerify = true
+			ServerName:         sni,
+			InsecureSkipVerify: true,
 		}
 
 		tlsConn := tls.Client(conn, tlsConfig)
@@ -318,47 +551,174 @@ func isWEBProxyURL(proxyURL string) bool {
 	if err != nil {
 		return false
 	}
-
-	switch strings.ToLower(parsedProxy.Scheme) {
-	case "tg":
-		return strings.EqualFold(parsedProxy.Host, "webproxy")
-	case "http", "https":
-		switch strings.ToLower(parsedProxy.Hostname()) {
-		case "t.me", "www.t.me", "telegram.me", "www.telegram.me":
-			return strings.TrimSuffix(parsedProxy.Path, "/") == "/webproxy"
-		}
-	}
-
-	return false
+	return classifyTelegramLink(parsedProxy) == telegramLinkWEB
 }
 
 // parseWEBServer splits the "server" parameter of a WEB proxy link into the
-// bridge hostname, the dial address and an optional base path.
+// bridge hostname, the dial address and an optional base path. The host is
+// validated like Telegram Desktop does: a canonical lowercase hostname (or an
+// IP literal, accepted for local testing), with an optional base path whose
+// segments match [A-Za-z0-9][A-Za-z0-9_-]*. A "host:port" suffix is accepted
+// for local testing even though Telegram links imply port 443.
 func parseWEBServer(server string) (host string, address string, basePath string, err error) {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		return "", "", "", fmt.Errorf("missing server in WEB proxy URL")
 	}
 
-	hostPort, path, _ := strings.Cut(server, "/")
-	hostPort = strings.TrimSpace(hostPort)
-	if hostPort == "" {
+	if index := strings.Index(server, "://"); index >= 0 {
+		if !strings.EqualFold(server[:index], "https") {
+			return "", "", "", fmt.Errorf("invalid server in WEB proxy URL: only https is supported")
+		}
+		server = server[index+3:]
+	}
+	if server == "" {
 		return "", "", "", fmt.Errorf("invalid server in WEB proxy URL")
 	}
 
-	if parsedHost, port, splitErr := net.SplitHostPort(hostPort); splitErr == nil {
-		host = strings.ToLower(parsedHost)
-		address = net.JoinHostPort(host, port)
-	} else {
-		host = strings.ToLower(hostPort)
+	hostPort, path, _ := strings.Cut(server, "/")
+	hostPort = strings.TrimSpace(hostPort)
+
+	path = strings.TrimPrefix(path, "/")
+	path = strings.TrimSuffix(path, "/")
+	if err := validateWEBBasePath(path); err != nil {
+		return "", "", "", err
+	}
+
+	port := ""
+	if splitHost, splitPort, splitErr := net.SplitHostPort(hostPort); splitErr == nil {
+		hostPort = splitHost
+		port = splitPort
+		if err := validPort(port); err != nil {
+			return "", "", "", err
+		}
+	}
+
+	hostPort = strings.TrimPrefix(hostPort, "[")
+	hostPort = strings.TrimSuffix(hostPort, "]")
+	host, err = normalizeWEBHost(hostPort)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	switch {
+	case port != "":
+		address = dialAddress(host, port)
+	case strings.Contains(host, ":"):
+		address = "[" + host + "]"
+	default:
 		address = host
 	}
 
-	if host == "" {
-		return "", "", "", fmt.Errorf("invalid server in WEB proxy URL")
+	return host, address, path, nil
+}
+
+func validateWEBBasePath(path string) error {
+	if path == "" {
+		return nil
+	}
+	if len(path) > 128 {
+		return fmt.Errorf("invalid WEB proxy base path: more than 128 characters")
 	}
 
-	return host, address, strings.Trim(path, "/"), nil
+	segmentStart := true
+	for _, character := range path {
+		switch {
+		case character == '/':
+			if segmentStart {
+				return fmt.Errorf("invalid WEB proxy base path %q: empty segment", path)
+			}
+			segmentStart = true
+		case (character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9'):
+			segmentStart = false
+		case character == '-' || character == '_':
+			if segmentStart {
+				return fmt.Errorf("invalid WEB proxy base path %q: segment starts with %q", path, character)
+			}
+			segmentStart = false
+		default:
+			return fmt.Errorf("invalid WEB proxy base path %q: unexpected character %q", path, character)
+		}
+	}
+	if segmentStart {
+		return fmt.Errorf("invalid WEB proxy base path %q", path)
+	}
+	return nil
+}
+
+func normalizeWEBHost(value string) (string, error) {
+	host := strings.TrimSpace(value)
+	if host == "" {
+		return "", fmt.Errorf("invalid server in WEB proxy URL")
+	}
+	if strings.ContainsAny(host, "/?#@ \t\r\n") {
+		return "", fmt.Errorf("invalid server in WEB proxy URL: %q", value)
+	}
+
+	host = strings.ToLower(host)
+	if strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("invalid server in WEB proxy URL: trailing dot")
+	}
+
+	// IP literals are not produced by Telegram links, but accept them so that
+	// a relay can be checked locally. This also covers IPv6 literals whose
+	// colons would otherwise be rejected below.
+	if net.ParseIP(host) != nil {
+		return host, nil
+	}
+
+	if len(host) > 253 || !strings.Contains(host, ".") {
+		return "", fmt.Errorf("invalid server in WEB proxy URL: %q is not a fully qualified hostname", value)
+	}
+
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 {
+			return "", fmt.Errorf("invalid server in WEB proxy URL: bad label in %q", value)
+		}
+		for index, character := range label {
+			letter := (character >= 'a' && character <= 'z') ||
+				(character >= 'A' && character <= 'Z')
+			digit := character >= '0' && character <= '9'
+			if !letter && !digit && character != '-' {
+				return "", fmt.Errorf("invalid server in WEB proxy URL: unexpected character %q", character)
+			}
+			if character == '-' && (index == 0 || index == len(label)-1) {
+				return "", fmt.Errorf("invalid server in WEB proxy URL: label starts or ends with '-'")
+			}
+		}
+	}
+
+	if isNumericLabel(labels[len(labels)-1]) {
+		return "", fmt.Errorf("invalid server in WEB proxy URL: %q is an IP address", value)
+	}
+
+	return host, nil
+}
+
+func isNumericLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	hex := strings.HasPrefix(label, "0x") || strings.HasPrefix(label, "0X")
+	digits := label
+	if hex {
+		if len(label) == 2 {
+			return false
+		}
+		digits = label[2:]
+	}
+	for _, character := range digits {
+		decimal := character >= '0' && character <= '9'
+		alpha := (character >= 'a' && character <= 'f') ||
+			(character >= 'A' && character <= 'F')
+		if !decimal && !(hex && alpha) {
+			return false
+		}
+	}
+	return true
 }
 
 // decodeWEBSecret decodes the secret from a WEB proxy link. Root deployments
@@ -413,7 +773,18 @@ func deriveWEBBridge(host string, basePath string, secret []byte) string {
 }
 
 func checkWEBProxy(proxyURL string, timeout time.Duration) ProxyResult {
-	return checkWEBProxyWithClient(proxyURL, timeout, &http.Client{Timeout: timeout})
+	// Do not inherit HTTPS_PROXY / HTTP_PROXY from the environment: the relay
+	// must be reached directly, like every other check in this tool.
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	return checkWEBProxyWithClient(proxyURL, timeout, client)
 }
 
 func checkWEBProxyWithClient(proxyURL string, timeout time.Duration, client *http.Client) ProxyResult {
@@ -465,14 +836,14 @@ func checkWEBProxyWithClient(proxyURL string, timeout time.Duration, client *htt
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if err != nil {
-		result.Error = fmt.Sprintf("read error: %v", err)
+	if resp.StatusCode != http.StatusOK {
+		result.Error = fmt.Sprintf("status code: %d", resp.StatusCode)
 		return result
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		result.Error = fmt.Sprintf("status code: %d", resp.StatusCode)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		result.Error = fmt.Sprintf("read error: %v", err)
 		return result
 	}
 
@@ -489,15 +860,35 @@ func checkWEBProxyWithClient(proxyURL string, timeout time.Duration, client *htt
 }
 
 func checkProxy(proxyURL string, testURL string, timeout time.Duration) ProxyResult {
-	if isWEBProxyURL(proxyURL) {
-		return checkWEBProxy(proxyURL, timeout)
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		return ProxyResult{Proxy: proxyURL, Error: "empty proxy URL"}
 	}
-	if strings.HasPrefix(proxyURL, "socks5://") {
-		return checkSOCKS5Proxy(proxyURL, testURL, timeout)
-	} else if strings.HasPrefix(proxyURL, "vless://") {
-		return checkVLESSProxy(proxyURL, timeout)
-	} else if strings.HasPrefix(proxyURL, "mtproto://") || strings.HasPrefix(proxyURL, "tg://proxy") {
-		return checkMTProtoProxy(proxyURL, timeout)
+
+	parsedProxy, err := url.Parse(trimmed)
+	if err != nil {
+		return ProxyResult{Proxy: proxyURL, Error: fmt.Sprintf("parse error: %v", err)}
 	}
-	return checkHTTPProxy(proxyURL, testURL, timeout)
+
+	switch classifyTelegramLink(parsedProxy) {
+	case telegramLinkWEB:
+		return checkWEBProxy(trimmed, timeout)
+	case telegramLinkMTProto:
+		return checkMTProtoProxy(trimmed, timeout)
+	case telegramLinkSOCKS:
+		return checkTelegramSOCKSProxy(trimmed, testURL, timeout)
+	}
+
+	switch strings.ToLower(parsedProxy.Scheme) {
+	case "socks5", "socks5h", "socks":
+		return checkSOCKS5Proxy(trimmed, testURL, timeout)
+	case "vless":
+		return checkVLESSProxy(trimmed, timeout)
+	case "mtproto":
+		return checkMTProtoProxy(trimmed, timeout)
+	case "http", "https":
+		return checkHTTPProxy(trimmed, testURL, timeout)
+	default:
+		return ProxyResult{Proxy: proxyURL, Error: fmt.Sprintf("unsupported proxy scheme: %q", parsedProxy.Scheme)}
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,33 +43,57 @@ func main() {
 		testURL = "http://" + testURL
 	}
 
+	concurrency := 10
+	if value := strings.TrimSpace(os.Getenv("MAX_CONCURRENCY")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 {
+			fmt.Printf("Warning: invalid MAX_CONCURRENCY %q, using %d\n", value, concurrency)
+		} else {
+			concurrency = parsed
+		}
+	}
+	if concurrency > len(proxies) {
+		concurrency = len(proxies)
+	}
+
 	timeout := 10 * time.Second
 
-	fmt.Printf("Testing %d proxies against: %s\n", len(proxies), testURL)
+	fmt.Printf("Testing %d proxies against: %s (concurrency: %d)\n", len(proxies), testURL, concurrency)
 	fmt.Println(strings.Repeat("-", 80))
 
-	var wg sync.WaitGroup
-	resultChan := make(chan ProxyResult, len(proxies))
+	jobs := make(chan string)
+	results := make(chan ProxyResult, len(proxies))
 
-	for _, proxy := range proxies {
-		wg.Add(1)
-		go func(p string) {
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go func() {
 			defer wg.Done()
-			resultChan <- checkProxy(p, testURL, timeout)
-		}(proxy)
+			for proxy := range jobs {
+				results <- checkProxy(proxy, testURL, timeout)
+			}
+		}()
 	}
 
 	go func() {
-		wg.Wait()
-		close(resultChan)
+		for _, proxy := range proxies {
+			jobs <- proxy
+		}
+		close(jobs)
 	}()
 
-	for result := range resultChan {
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	for result := range results {
+		display := string([]rune(result.Proxy)[:min(180, len([]rune(result.Proxy)))])
 		if result.Healthy {
-			fmt.Printf("\033[32m✓\033[0m %s\n", string([]rune(result.Proxy)[:min(180, len([]rune(result.Proxy)))]))
+			fmt.Printf("\033[32m✓\033[0m %s\n", display)
 			fmt.Printf("  Latency: %v\n", result.Latency)
 		} else {
-			fmt.Printf("\033[31m✗\033[0m %s\n", string([]rune(result.Proxy)[:min(180, len([]rune(result.Proxy)))]))
+			fmt.Printf("\033[31m✗\033[0m %s\n", display)
 			fmt.Printf("  Error: %s\n", result.Error)
 		}
 	}

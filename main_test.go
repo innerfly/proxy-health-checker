@@ -306,6 +306,13 @@ func TestCheckWEBProxy(t *testing.T) {
 		t.Error("Expected the checker to request the derived bridge capability")
 	}
 
+	// The optional https:// prefix on the server parameter must be stripped.
+	prefixedURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape("https://"+serverAddr), secretHex)
+	result = checkWEBProxyWithClient(prefixedURL, 2*time.Second, client)
+	if !result.Healthy {
+		t.Errorf("Expected healthy WEB proxy with https:// prefix, got error: %s", result.Error)
+	}
+
 	// An invalid secret makes the relay serve its public website, which must
 	// not be mistaken for a working bridge.
 	wrongSecretURL := fmt.Sprintf("https://t.me/webproxy?server=%s&secret=%s", url.QueryEscape(serverAddr), "ffffffffffffffffffffffffffffffff")
@@ -374,6 +381,22 @@ func TestCheckWEBProxyInvalidLinks(t *testing.T) {
 			proxyURL:   "https://t.me/webproxy?server=proxy.example.com&secret=zzzz",
 			wantErrSub: "invalid WEB proxy secret",
 		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=http://proxy.example.com&secret=000102030405060708090a0b0c0d0e0f",
+			wantErrSub: "only https is supported",
+		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=proxy.example.com/a//b&secret=000102030405060708090a0b0c0d0e0f",
+			wantErrSub: "empty segment",
+		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=proxy.example.com:70000&secret=000102030405060708090a0b0c0d0e0f",
+			wantErrSub: "invalid port",
+		},
+		{
+			proxyURL:   "https://t.me/webproxy?server=localhost&secret=000102030405060708090a0b0c0d0e0f",
+			wantErrSub: "fully qualified hostname",
+		},
 	}
 
 	for _, tt := range tests {
@@ -384,6 +407,336 @@ func TestCheckWEBProxyInvalidLinks(t *testing.T) {
 		if !strings.Contains(result.Error, tt.wantErrSub) {
 			t.Errorf("Expected error containing %q for %q, got %q", tt.wantErrSub, tt.proxyURL, result.Error)
 		}
+	}
+}
+
+func TestLoadEnvDoesNotOverride(t *testing.T) {
+	t.Setenv("PHC_TEST_KEEP", "from-env")
+	t.Setenv("PHC_TEST_FILE_ONLY", "")
+
+	tmpFile := t.TempDir() + "/.env"
+	content := "PHC_TEST_KEEP=from-file\nPHC_TEST_FILE_ONLY=from-file\n"
+	if err := os.WriteFile(tmpFile, []byte(content), 0o600); err != nil {
+		t.Fatalf("Failed to write temp env: %v", err)
+	}
+
+	// An empty value is still "present" and must not be replaced.
+	os.Setenv("PHC_TEST_FILE_ONLY", "")
+	defer os.Unsetenv("PHC_TEST_FILE_ONLY")
+
+	if err := loadEnv(tmpFile); err != nil {
+		t.Fatalf("loadEnv failed: %v", err)
+	}
+	if got := os.Getenv("PHC_TEST_KEEP"); got != "from-env" {
+		t.Errorf("Expected environment value to win, got %q", got)
+	}
+	if got := os.Getenv("PHC_TEST_FILE_ONLY"); got != "" {
+		t.Errorf("Expected empty environment value to win, got %q", got)
+	}
+}
+
+func TestClassifyTelegramLink(t *testing.T) {
+	tests := []struct {
+		link string
+		want telegramLinkKind
+	}{
+		{"https://t.me/proxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"https://t.me/proxy/?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"http://t.me/proxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"https://telegram.me/proxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"https://telegram.dog/proxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"tg://proxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkMTProto},
+		{"https://t.me/socks?server=example.com&port=1080", telegramLinkSOCKS},
+		{"tg://socks?server=example.com&port=1080", telegramLinkSOCKS},
+		{"https://t.me/webproxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkWEB},
+		{"tg://webproxy?server=example.com&secret=000102030405060708090a0b0c0d0e0f", telegramLinkWEB},
+		{"https://t.me/", telegramLinkNone},
+		{"https://t.me/proxyx?server=example.com", telegramLinkNone},
+		{"https://example.com/proxy?server=example.com", telegramLinkNone},
+		{"https://t.me/joinchat/abc", telegramLinkNone},
+		{"socks5://127.0.0.1:1080", telegramLinkNone},
+	}
+
+	for _, tt := range tests {
+		parsed, err := url.Parse(tt.link)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tt.link, err)
+		}
+		if got := classifyTelegramLink(parsed); got != tt.want {
+			t.Errorf("classifyTelegramLink(%q) = %v, want %v", tt.link, got, tt.want)
+		}
+	}
+}
+
+func TestValidateMTProtoSecret(t *testing.T) {
+	emulated := append([]byte{0xee}, make([]byte, 20)...)
+
+	valid := []string{
+		"000102030405060708090a0b0c0d0e0f",
+		"DD" + strings.Repeat("00", 16),
+		hex.EncodeToString(emulated),
+		base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef")),
+		base64.RawURLEncoding.EncodeToString(append([]byte{0xdd}, []byte("0123456789abcdef")...)),
+	}
+	for _, secret := range valid {
+		if err := validateMTProtoSecret(secret); err != nil {
+			t.Errorf("Expected secret %q to be valid, got: %v", secret, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"zz",
+		"abc",
+		strings.Repeat("00", 15),
+		"aa" + strings.Repeat("00", 16),
+		"ee" + strings.Repeat("00", 16),
+		strings.Repeat("aa", 20),
+	}
+	for _, secret := range invalid {
+		if err := validateMTProtoSecret(secret); err == nil {
+			t.Errorf("Expected secret %q to be rejected", secret)
+		}
+	}
+}
+
+func TestParseWEBServer(t *testing.T) {
+	valid := []struct {
+		server   string
+		host     string
+		address  string
+		basePath string
+	}{
+		{"w3.innerfly.ru", "w3.innerfly.ru", "w3.innerfly.ru", ""},
+		{"W3.InnerFly.RU", "w3.innerfly.ru", "w3.innerfly.ru", ""},
+		{"w3.innerfly.ru/base/path", "w3.innerfly.ru", "w3.innerfly.ru", "base/path"},
+		{"w3.innerfly.ru/Base_Path-1/", "w3.innerfly.ru", "w3.innerfly.ru", "Base_Path-1"},
+		{"https://w3.innerfly.ru/", "w3.innerfly.ru", "w3.innerfly.ru", ""},
+		{"127.0.0.1:8443", "127.0.0.1", "127.0.0.1:8443", ""},
+		{"[::1]:8443", "::1", "[::1]:8443", ""},
+		{"w3.innerfly.ru//path", "w3.innerfly.ru", "w3.innerfly.ru", "path"},
+	}
+
+	for _, tt := range valid {
+		host, address, basePath, err := parseWEBServer(tt.server)
+		if err != nil {
+			t.Errorf("parseWEBServer(%q) failed: %v", tt.server, err)
+			continue
+		}
+		if host != tt.host || address != tt.address || basePath != tt.basePath {
+			t.Errorf("parseWEBServer(%q) = (%q, %q, %q), want (%q, %q, %q)",
+				tt.server, host, address, basePath, tt.host, tt.address, tt.basePath)
+		}
+	}
+
+	invalid := []struct {
+		server     string
+		wantErrSub string
+	}{
+		{"", "missing server"},
+		{"http://w3.innerfly.ru", "only https"},
+		{"w3.innerfly.ru:0", "invalid port"},
+		{"w3.innerfly.ru:70000", "invalid port"},
+		{"w3.innerfly.ru/a//b", "empty segment"},
+		{"w3.innerfly.ru/-bad", "starts with"},
+		{"w3.innerfly.ru/dot.ted", "unexpected character"},
+		{"localhost", "fully qualified hostname"},
+		{"w3.innerfly.ru.", "trailing dot"},
+		{"1.2.3", "IP address"},
+	}
+
+	for _, tt := range invalid {
+		_, _, _, err := parseWEBServer(tt.server)
+		if err == nil {
+			t.Errorf("Expected parseWEBServer(%q) to fail", tt.server)
+			continue
+		}
+		if !strings.Contains(err.Error(), tt.wantErrSub) {
+			t.Errorf("parseWEBServer(%q) error = %q, want substring %q", tt.server, err, tt.wantErrSub)
+		}
+	}
+}
+
+func startMTProtoMock(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start mock server: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	return ln
+}
+
+func TestCheckTelegramMTProtoLinks(t *testing.T) {
+	ln := startMTProtoMock(t)
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	secret := "dd000102030405060708090a0b0c0d0e0f"
+	links := []string{
+		fmt.Sprintf("https://t.me/proxy?server=%s&port=%s&secret=%s", host, port, secret),
+		fmt.Sprintf("tg://proxy?server=%s&port=%s&secret=%s", host, port, secret),
+		fmt.Sprintf("https://telegram.me/proxy?server=%s&port=%s&secret=%s", host, port, secret),
+	}
+	for _, link := range links {
+		result := checkProxy(link, "http://example.com", 2*time.Second)
+		if !result.Healthy {
+			t.Errorf("Expected %q to be healthy, got: %s", link, result.Error)
+		}
+		if result.Proxy != link {
+			t.Errorf("Expected proxy %q to be preserved, got %q", link, result.Proxy)
+		}
+	}
+
+	// t.me is only parsed: an invalid secret must fail locally.
+	badSecretURL := fmt.Sprintf("https://t.me/proxy?server=%s&port=%s&secret=xyz", host, port)
+	result := checkProxy(badSecretURL, "http://example.com", 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "invalid MTProto secret") {
+		t.Errorf("Expected invalid secret error, got: %+v", result)
+	}
+
+	missingServerURL := fmt.Sprintf("https://t.me/proxy?port=%s&secret=%s", port, secret)
+	result = checkProxy(missingServerURL, "http://example.com", 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "missing server") {
+		t.Errorf("Expected missing server error, got: %+v", result)
+	}
+
+	badPortURL := fmt.Sprintf("https://t.me/proxy?server=%s&port=70000&secret=%s", host, secret)
+	result = checkProxy(badPortURL, "http://example.com", 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "invalid port") {
+		t.Errorf("Expected invalid port error, got: %+v", result)
+	}
+}
+
+func startSOCKSMock(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Failed to start SOCKS mock: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveSOCKSMock(conn)
+		}
+	}()
+	return ln
+}
+
+func serveSOCKSMock(conn net.Conn) {
+	defer conn.Close()
+
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(conn, header); err != nil || header[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, int(header[1]))
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return
+	}
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+
+	request := make([]byte, 4)
+	if _, err := io.ReadFull(conn, request); err != nil {
+		return
+	}
+	switch request[3] {
+	case 0x01:
+		if _, err := io.ReadFull(conn, make([]byte, 4+2)); err != nil {
+			return
+		}
+	case 0x03:
+		length := make([]byte, 1)
+		if _, err := io.ReadFull(conn, length); err != nil {
+			return
+		}
+		if _, err := io.ReadFull(conn, make([]byte, int(length[0])+2)); err != nil {
+			return
+		}
+	case 0x04:
+		if _, err := io.ReadFull(conn, make([]byte, 16+2)); err != nil {
+			return
+		}
+	default:
+		return
+	}
+
+	// Success, bound address 0.0.0.0:0.
+	conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+}
+
+func TestCheckTelegramSOCKSLinks(t *testing.T) {
+	ln := startSOCKSMock(t)
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	links := []string{
+		fmt.Sprintf("https://t.me/socks?server=%s&port=%s", host, port),
+		fmt.Sprintf("tg://socks?server=%s&port=%s", host, port),
+	}
+	for _, link := range links {
+		result := checkProxy(link, "http://example.com", 2*time.Second)
+		if !result.Healthy {
+			t.Errorf("Expected %q to be healthy, got: %s", link, result.Error)
+		}
+		if result.Proxy != link {
+			t.Errorf("Expected proxy %q to be preserved, got %q", link, result.Proxy)
+		}
+	}
+
+	missingPortURL := fmt.Sprintf("https://t.me/socks?server=%s", host)
+	result := checkProxy(missingPortURL, "http://example.com", 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "missing port") {
+		t.Errorf("Expected missing port error, got: %+v", result)
+	}
+}
+
+func TestCheckVLESSRealityProxy(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+
+	address := strings.TrimPrefix(server.URL, "https://")
+	uuid := "07842c30-a056-4f60-a624-6a0d7ad5a4f2"
+	pbk := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+	link := fmt.Sprintf("vless://%s@%s?encryption=none&security=reality&sni=localhost&pbk=%s&sid=ab&type=tcp", uuid, address, pbk)
+	result := checkVLESSProxy(link, 2*time.Second)
+	if !result.Healthy {
+		t.Errorf("Expected REALITY proxy with a self-signed certificate to be healthy, got: %s", result.Error)
+	}
+
+	// The link itself must still be validated: a malformed pbk is rejected.
+	badKeyLink := fmt.Sprintf("vless://%s@%s?encryption=none&security=reality&sni=localhost&pbk=short", uuid, address)
+	result = checkVLESSProxy(badKeyLink, 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "invalid pbk") {
+		t.Errorf("Expected invalid pbk error, got: %+v", result)
+	}
+
+	badUUIDLink := fmt.Sprintf("vless://not-a-uuid@%s?encryption=none", address)
+	result = checkVLESSProxy(badUUIDLink, 2*time.Second)
+	if result.Healthy || !strings.Contains(result.Error, "invalid UUID") {
+		t.Errorf("Expected invalid UUID error, got: %+v", result)
 	}
 }
 

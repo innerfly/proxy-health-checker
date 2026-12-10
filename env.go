@@ -6,6 +6,9 @@ import (
 	"strings"
 )
 
+// loadEnv reads KEY=VALUE pairs from filename. Values already present in the
+// process environment are kept, so `PROXY_LIST=... go run .` overrides .env.
+// Continuation lines after `KEY=` are joined with commas.
 func loadEnv(filename string) error {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -16,6 +19,15 @@ func loadEnv(filename string) error {
 	scanner := bufio.NewScanner(file)
 	var currentKey string
 	var currentValue strings.Builder
+
+	setCurrent := func() {
+		if currentKey == "" {
+			return
+		}
+		if _, exists := os.LookupEnv(currentKey); !exists {
+			os.Setenv(currentKey, currentValue.String())
+		}
+	}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -28,9 +40,7 @@ func loadEnv(filename string) error {
 		// Check if line starts a new KEY=VALUE entry
 		if key, value, ok := strings.Cut(line, "="); ok && !strings.ContainsAny(strings.TrimSpace(key), ":/?&") {
 			// Save previous key-value if exists
-			if currentKey != "" {
-				os.Setenv(currentKey, currentValue.String())
-			}
+			setCurrent()
 
 			// Parse new key-value
 			currentKey = strings.TrimSpace(key)
@@ -48,9 +58,7 @@ func loadEnv(filename string) error {
 	}
 
 	// Save last key-value
-	if currentKey != "" {
-		os.Setenv(currentKey, currentValue.String())
-	}
+	setCurrent()
 
 	return scanner.Err()
 }
